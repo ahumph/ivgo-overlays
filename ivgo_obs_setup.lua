@@ -1384,7 +1384,8 @@ end
 -- /overlays/shared/layouts.json, the same file 17-interview.html draws
 -- its frames from. Fetched on each build (curl comes with Windows 10 and
 -- macOS) and kept in layouts.cache.json beside this script for a build
--- without the internet. Returns the "panel" table, or nil.
+-- without the internet. Returns the "panel" table (nil if it couldn't be
+-- read) and the "vertical" table (nil if the file has none).
 local function load_golden()
     local cache = repo_dir() .. "/layouts.cache.json"
     local tmp = cache .. ".tmp"
@@ -1400,7 +1401,7 @@ local function load_golden()
         if ok and type(data) == "table" and type(data.panel) == "table" then
             os.remove(cache)
             os.rename(tmp, cache)
-            return data.panel
+            return data.panel, data.vertical
         end
         print("[IVGO] The layouts file from the site didn't read (" .. tostring(data) .. ").")
     else
@@ -1413,7 +1414,7 @@ local function load_golden()
         local ok, data = pcall(json_decode, cached)
         if ok and type(data) == "table" and type(data.panel) == "table" then
             print("[IVGO] Using the layouts from the last build that reached the site.")
-            return data.panel
+            return data.panel, data.vertical
         end
     end
     return nil
@@ -1587,59 +1588,37 @@ end
 
 local VERTICAL_CANVAS = "Aitum Vertical"
 
--- Source rectangles {x, y, w, h} on the 1080x1920 canvas. They must match
--- V_LAYOUTS in ivgo-ex's 17-interview.html, times 1.5 (V_SCALE). Two people
--- large, top and bottom; who they are is vertical_people below.
+-- Source rectangles {x, y, w, h} on the 1080x1920 canvas for Starting
+-- Soon and Be Right Back. They must match V_LAYOUTS in ivgo-ex's
+-- 17-interview.html, times 1.5 (V_SCALE). Welcome and Talk come from
+-- layouts.json's "vertical" layouts instead (vertical_cams below).
 local VERTICAL_LAYOUTS = {
     starting = {
         preroll    = {18, 93, 1044, 588},
-    },
-    welcome = {
-        top        = {18, 93, 1044, 690},
-        bottom     = {18, 795, 1044, 690},
-    },
-    talk = {
-        top        = {18, 93, 1044, 690},
-        bottom     = {18, 795, 1044, 690},
-        game       = {18, 1497, 720, 405},
-        inset      = {486, 1755, 240, 135},
     },
     brb = {
         preroll    = {18, 93, 1044, 588},
     },
 }
 
--- Which person goes in each vertical slot, as 17-interview.html's vTop
--- and friends, by list order among the hosts. Welcome: the second host on
--- top and the first under them. Talk: the second host (or the only one)
--- and the first guest, with the player inset on the game when they aren't
--- one of the two. No game, no game or inset.
--- Welcome: the first two hosts, in list order, top to bottom. Talk: the
--- first guest on top (no guest: the second host) and the first host under
--- them. With the game on, the player is the inset on it and the two big
--- boxes go to the others, as on the main Talk. Matches
--- 17-interview.html's vertical layout.
-local function vertical_people(layout, hosts, guests, gameplay, player)
-    if layout == "welcome" then
-        return {top = hosts[1], bottom = hosts[2]}
-    end
-    if layout == "talk" then
-        local inset = gameplay and player or nil
-        local function others(list)
-            local out = {}
-            for _, p in ipairs(list) do
-                if p ~= inset then table.insert(out, p) end
-            end
-            return out
+local V_SCALE = 1.5
+
+-- Welcome and Talk on the vertical canvas: every camera the same size,
+-- from layouts.json's "vertical" layout for how many there are (720x1280
+-- units, times V_SCALE), in line order. Welcome is the hosts, Talk
+-- everyone. No game on vertical. Returns a list of {person, rect}.
+-- Matches 17-interview.html's VPeople.
+local function vertical_cams(vgolden, who)
+    local L = vgolden and vgolden[tostring(#who)]
+    if not (L and L.cams) then return nil end
+    local out = {}
+    for i, p in ipairs(who) do
+        local c = L.cams[i]
+        if c then
+            out[#out + 1] = {p, {c[1] * V_SCALE, c[2] * V_SCALE, c[3] * V_SCALE, c[4] * V_SCALE}}
         end
-        local h, g = others(hosts), others(guests)
-        local top = g[1] or h[2] or h[1]
-        local bottom = top ~= h[1] and h[1] or nil
-        -- The player alone: they take the top box, no inset.
-        if not top then top, inset = inset, nil end
-        return {top = top, bottom = bottom, inset = inset, game = gameplay}
     end
-    return {}
+    return out
 end
 
 -- Main scene -> the vertical scene it switches to. Talk serves Game too.
@@ -1747,7 +1726,7 @@ local function make_vertical_overlay(name, url)
     return src
 end
 
-local function build_vertical_interview(base, params, preroll, socket_url, hosts, guests, gameplay, player, remote_game)
+local function build_vertical_interview(base, params, preroll, socket_url, hosts, people, vgolden)
     local canvas, width, height = open_vertical_canvas()
     if not canvas then return end
 
@@ -1776,28 +1755,26 @@ local function build_vertical_interview(base, params, preroll, socket_url, hosts
             made[vertical_name] = true
             local scene, scene_src = get_vertical_scene(canvas, vertical_name)
             if scene then
-                local r = VERTICAL_LAYOUTS[layout]
-                local who = vertical_people(layout, hosts, guests, gameplay, player)
+                local r = VERTICAL_LAYOUTS[layout] or {}
                 place(scene, back, 0, 0, 1080, 1920)
                 place_fill(scene, preroll, r.preroll)
-                remove_from_scene(scene, remote_game and GAME_CAPTURE or REMOTE_GAME)
-                if who.game then
-                    local game = interview_game_source(remote_game)
-                    place_fill(scene, game, r.game)
-                    if game then obs.obs_source_release(game) end
-                else
-                    remove_from_scene(scene, remote_game and REMOTE_GAME or GAME_CAPTURE)
+                -- No game on vertical.
+                remove_from_scene(scene, GAME_CAPTURE)
+                remove_from_scene(scene, REMOTE_GAME)
+                local who = layout == "welcome" and hosts or layout == "talk" and people or {}
+                local cams = vertical_cams(vgolden, who)
+                if #who > 0 and not cams then
+                    print("[IVGO] The layouts file has no vertical layout for " .. #who ..
+                          " cameras, so '" .. vertical_name .. "' has none.")
                 end
                 local used = {}
-                for _, slot in ipairs({"top", "bottom", "inset"}) do
-                    local p = who[slot]
-                    if p and r[slot] then
-                        used[p.cam] = true
-                        local cam = person_cam_source(p)
-                        -- Under the overlay, if this build adds it.
-                        keep_below(scene, place_fill(scene, cam, r[slot]), obs.obs_source_get_name(overlay))
-                        if cam then obs.obs_source_release(cam) end
-                    end
+                for _, pc in ipairs(cams or {}) do
+                    local p, rect = pc[1], pc[2]
+                    used[p.cam] = true
+                    local cam = person_cam_source(p)
+                    -- Under the overlay, if this build adds it.
+                    keep_below(scene, place_fill(scene, cam, rect), obs.obs_source_get_name(overlay))
+                    if cam then obs.obs_source_release(cam) end
                 end
                 remove_other_cams(scene, used)
                 place(scene, overlay, 0, 0, 1080, 1920)
@@ -1938,7 +1915,7 @@ local function build_interview(base, people, gameplay, talk_game, remote_game, p
     -- alerts play once; the overlay reads the live scene's name and draws
     -- the matching layout. Bind a hotkey to each scene in Settings >
     -- Hotkeys to switch.
-    local golden = load_golden()
+    local golden, vgolden = load_golden()
     if not golden then
         print("[IVGO] Interview scenes skipped: no layouts file. Check the internet connection and build again.")
         return
@@ -2004,7 +1981,7 @@ local function build_interview(base, people, gameplay, talk_game, remote_game, p
     end
     build_interview_scene("IVGO · 17 Interview · Be Right Back", INTERVIEW_LAYOUTS.brb, opts(), back, overlay, preroll, base, socket_url, np_base)
 
-    if vertical then build_vertical_interview(base, params, preroll, socket_url, hosts, guests, gameplay, player, remote_game) end
+    if vertical then build_vertical_interview(base, params, preroll, socket_url, hosts, people, vgolden) end
 
     if preroll then obs.obs_source_release(preroll) end
     obs.obs_source_release(back)
