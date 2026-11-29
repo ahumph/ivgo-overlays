@@ -501,7 +501,7 @@ Two triggers:
 - **Anyone pastes a clip link.** All link shapes work (`clips.twitch.tv/<slug>`, `twitch.tv/<channel>/clip/<slug>?filter=...`, `m.twitch.tv/clip/<slug>`, embed URLs). The clip plays **only if it belongs to this channel** — anyone else's clip is dropped with a console note. That filter is the whole safety story: without it, any viewer could put arbitrary video and audio on the stream.
 - **A mod types `!so <user>`.** Plays a random clip from that streamer's Featured Clips shelf, falling back to their most-viewed clip. The channel filter is skipped here by design.
 
-Clips play at full volume — ride your own levels. The installer configures the source's audio for you: **Control audio via OBS** (`reroute_audio`) so it lands in the mixer as its own channel, and **Monitor and Output** so you hear it too. Without the first, browser audio bypasses the mixer and only reaches the stream if you happen to capture desktop audio.
+Clips play at the **Clip volume** set under **Audio** in the script's settings (-8 dB by default), with a -1 dB limiter. The installer configures the source's audio for you: **Control audio via OBS** (`reroute_audio`) so it lands in the mixer as its own channel, and **Monitor and Output** so you hear it too. Without the first, browser audio bypasses the mixer and only reaches the stream if you happen to capture desktop audio.
 
 That reroute buffers the audio slightly behind the picture, so the panel deliberately sits on the clip's last frame for a moment before fading — otherwise tearing the `<video>` down on `ended` throws away whatever audio OBS hasn't played yet, and the clip's last couple of seconds come out silent. Tune the hold with `clip_tail` (see below).
 

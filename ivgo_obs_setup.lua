@@ -199,25 +199,133 @@ local function make_capture(name, kind)
     return src
 end
 
+-- ── audio levels ──────────────────────────────────────────────────────────────
+-- Three faders set from the Audio section of the script's settings, reset to
+-- those values on every build, so a fader nudged mid-stream comes back to
+-- the agreed level next build. Change the level in settings, not the mixer.
+--   alert_db: every overlay that plays alert sounds (and the fire/card pulls)
+--   game_db:  the game capture and the interview's remote game feed
+--   clip_db:  the clip player
+-- Each of those also gets a -1 dB limiter so a hot clip can't clip the
+-- stream, and the game is ducked under the mic (see apply_ducking).
+local AUDIO_DEFAULTS = { alert_db = -3.0, game_db = -8.0, clip_db = -8.0 }
+
+local function level_db(key)
+    if settings_ref then return obs.obs_data_get_double(settings_ref, key) end
+    return AUDIO_DEFAULTS[key]
+end
+
+local function set_level(src, key)
+    obs.obs_source_set_volume(src, 10 ^ (level_db(key) / 20))
+end
+
+local function remove_filter(src, name)
+    local f = obs.obs_source_get_filter_by_name(src, name)
+    if f then
+        obs.obs_source_filter_remove(src, f)
+        obs.obs_source_release(f)
+    end
+end
+
+-- A brick-wall limiter at -1 dB. Removed and added again on every build so
+-- it always sits last in the chain, after the ducking compressor. OBS
+-- applies the fader after filters, so the stream peaks at -1 dB plus the
+-- fader (-4 dB for alerts at -3).
+local LIMITER = "IVGO: Limiter"
+local function apply_limiter(src)
+    remove_filter(src, LIMITER)
+    local d = obs.obs_data_create()
+    obs.obs_data_set_double(d, "threshold",    -1.0)
+    obs.obs_data_set_int   (d, "release_time", 60)
+    local f = obs.obs_source_create_private("limiter_filter", LIMITER, d)
+    obs.obs_data_release(d)
+    if f then
+        obs.obs_source_filter_add(src, f)
+        obs.obs_source_release(f)
+    end
+end
+
+-- Ducks the game under your voice: a compressor sidechained from the mic
+-- source picked in settings (8:1 above -20 dB, 10 ms attack, 100 ms release).
+-- Only added when that source exists. Without a sidechain OBS's compressor
+-- squashes the game's own peaks instead, which isn't what this is for, so
+-- a missing or blank mic removes the filter.
+local DUCKER = "IVGO: Duck under mic"
+local function apply_ducking(src)
+    remove_filter(src, DUCKER)
+    local mic = settings_ref and obs.obs_data_get_string(settings_ref, "duck_mic") or ""
+    if mic == "" then return end
+    local mic_src = obs.obs_get_source_by_name(mic)
+    if not mic_src then
+        print("[IVGO] Ducking: no audio source called '" .. mic .. "'. Pick your mic under Audio and build again.")
+        return
+    end
+    obs.obs_source_release(mic_src)
+    local d = obs.obs_data_create()
+    obs.obs_data_set_double(d, "ratio",            8.0)
+    obs.obs_data_set_double(d, "threshold",        -20.0)
+    obs.obs_data_set_int   (d, "attack_time",      10)
+    obs.obs_data_set_int   (d, "release_time",     100)
+    obs.obs_data_set_double(d, "output_gain",      0.0)
+    obs.obs_data_set_string(d, "sidechain_source", mic)
+    local f = obs.obs_source_create_private("compressor_filter", DUCKER, d)
+    obs.obs_data_release(d)
+    if f then
+        obs.obs_source_filter_add(src, f)
+        obs.obs_source_release(f)
+    end
+end
+
+-- Level, ducking, then limiter (in that order, so the limiter ends last).
+local function configure_game_audio(src)
+    set_level(src, "game_db")
+    apply_ducking(src)
+    apply_limiter(src)
+end
+
+-- Audio inputs for the ducking mic list: the global Mic/Aux channels from
+-- Settings > Audio, then every input source in the collection.
+local INPUT_KINDS = {
+    wasapi_input_capture = true, coreaudio_input_capture = true,
+    pulse_input_capture = true, alsa_input_capture = true,
+}
+local function audio_input_names()
+    local names, seen = {}, {}
+    local function take(s)
+        if s and INPUT_KINDS[obs.obs_source_get_unversioned_id(s)] then
+            local n = obs.obs_source_get_name(s)
+            if n and not seen[n] then seen[n] = true; table.insert(names, n) end
+        end
+    end
+    for ch = 0, 5 do
+        local s = obs.obs_get_output_source(ch)
+        if s then take(s); obs.obs_source_release(s) end
+    end
+    local list = obs.obs_enum_sources()
+    if list then
+        for _, s in ipairs(list) do take(s) end
+        obs.source_list_release(list)
+    end
+    return names
+end
+
 local function make_game_capture(name)
     -- Like make_capture but ensures the game's audio is routed through the
     -- source. capture_audio is updated on existing sources too, so re-running
     -- the installer turns audio on for sources created before this change.
-    -- Volume is reset to -12 dBFS on every refresh — game audio at 0 dB clips
-    -- against voice; -12 dB leaves headroom for chat toasts and the host mic.
-    -- (display_capture on macOS ignores capture_audio; harmless to set.)
+    -- Level, ducking and limiter come from configure_game_audio on every
+    -- refresh. (display_capture on macOS ignores capture_audio; harmless.)
     -- Output only, not monitored: you already hear the game from the PC,
     -- so monitoring it too plays it twice. Set on existing sources as well,
     -- to undo the old Monitor and Output setting.
     local kind = game_type()
-    local mul = 10 ^ (-12 / 20)   -- -12 dBFS as linear multiplier (~0.2512)
     local existing = obs.obs_get_source_by_name(name)
     if existing then
         local d = obs.obs_source_get_settings(existing)
         obs.obs_data_set_bool(d, "capture_audio", true)
         obs.obs_source_update(existing, d)
         obs.obs_data_release(d)
-        obs.obs_source_set_volume(existing, mul)
+        configure_game_audio(existing)
         obs.obs_source_set_monitoring_type(existing, obs.OBS_MONITORING_TYPE_NONE)
         return existing
     end
@@ -226,7 +334,7 @@ local function make_game_capture(name)
     local src = obs.obs_source_create(kind, name, d, nil)
     obs.obs_data_release(d)
     if src then
-        obs.obs_source_set_volume(src, mul)
+        configure_game_audio(src)
         obs.obs_source_set_monitoring_type(src, obs.OBS_MONITORING_TYPE_NONE)
     end
     return src
@@ -251,14 +359,16 @@ local function configure_audio_source(src)
 end
 
 -- A scene's main overlay plays the alert sounds. Give it a fader in
--- OBS's mixer (monitored, like configure_audio_source), reset to -12 dBFS
--- on every build, the same as the game capture: the alert clips peak near
--- 0 dB and drown the game at full volume. Without this its sound skips
--- OBS and goes straight to the desktop speakers, never reaching the
--- stream. In the mixer it's only heard while its scene is live.
+-- OBS's mixer (monitored, like configure_audio_source), reset to the
+-- Alert volume setting on every build, with the -1 dB limiter: the alert
+-- clips peak near 0 dB. Without this its sound skips OBS and goes
+-- straight to the desktop speakers, never reaching the stream. In the
+-- mixer it's only heard while its scene is live. The fire overlay and
+-- card pull play alert sounds too, so they share it.
 local function configure_alert_overlay(src)
     configure_audio_source(src)
-    obs.obs_source_set_volume(src, 10 ^ (-12 / 20))
+    set_level(src, "alert_db")
+    apply_limiter(src)
 end
 
 -- For pages that play no sound (sound=0 or canvas=vertical in the URL):
@@ -466,7 +576,7 @@ local function build_fire(scene, base, socket_url)
     local url = base .. "/fire?toasts=0&egg_off=1&raid_bg_off=1"
     local src = make_browser("IVGO: Fire Overlay", append_socket_url(url, socket_url))
     if src then
-        configure_audio_source(src)
+        configure_alert_overlay(src)
         place(scene, src, 0, 0, 1920, 1080)
         obs.obs_source_release(src)
     end
@@ -487,7 +597,7 @@ local function build_card_pull(scene, base, socket_url)
     local url = base .. "/card-pull?toasts=0&egg_off=1&raid_bg_off=1"
     local src = make_browser("IVGO: Card Pull", append_socket_url(url, socket_url))
     if src then
-        configure_audio_source(src)
+        configure_alert_overlay(src)
         place(scene, src, 0, 0, 1920, 1080)
         obs.obs_source_release(src)
     end
@@ -554,6 +664,8 @@ end
 local function configure_clip_source(src)
     configure_stateful_source(src)
     configure_audio_source(src)
+    set_level(src, "clip_db")
+    apply_limiter(src)
     -- The BRB reel asks OBS which scene is live (obsstudio.getCurrentScene),
     -- which needs page permission 2, "Read access to user information".
     local d = obs.obs_source_get_settings(src)
@@ -1310,7 +1422,11 @@ local GAME_CAPTURE = "IVGO: Game Capture"
 local REMOTE_GAME  = "IVGO: Interview Game (Remote)"
 
 local function interview_game_source(remote)
-    if remote then return make_remote_feed(REMOTE_GAME) end
+    if remote then
+        local src = make_remote_feed(REMOTE_GAME)
+        if src then configure_game_audio(src) end
+        return src
+    end
     return make_game_capture(GAME_CAPTURE)
 end
 
@@ -1851,7 +1967,7 @@ local function build_vertical_main(base, host, host_role, countdown_mins, socket
         add(scene, make_capture("IVGO: Host Camera", cam_type()), VERTICAL_MAIN.game.cam, true)
         local overlay = make_vertical_overlay("IVGO: Game Overlay (Vertical)", url("/game"))
         if overlay then
-            -- A fader at -12 dBFS like the main Game Overlay, but not
+            -- A fader at the Alert volume like the main Game Overlay, but not
             -- monitored. The page itself plays nothing (canvas=vertical):
             -- OBS mixes audio once for both canvases, so the main Game
             -- Overlay's alerts already reach the vertical stream.
@@ -1860,7 +1976,7 @@ local function build_vertical_main(base, host, host_role, countdown_mins, socket
             obs.obs_source_update(overlay, d)
             obs.obs_data_release(d)
             obs.obs_source_set_monitoring_type(overlay, obs.OBS_MONITORING_TYPE_NONE)
-            obs.obs_source_set_volume(overlay, 10 ^ (-12 / 20))
+            set_level(overlay, "alert_db")
         end
         add(scene, overlay, full)
     end)
@@ -2676,6 +2792,10 @@ function script_defaults(settings)
     obs.obs_data_set_default_bool  (settings, "help_card", true)
     obs.obs_data_set_default_bool  (settings, "bracket_scene", false)
     obs.obs_data_set_default_bool  (settings, "speedrun_scene", false)
+    obs.obs_data_set_default_double(settings, "alert_db", AUDIO_DEFAULTS.alert_db)
+    obs.obs_data_set_default_double(settings, "game_db",  AUDIO_DEFAULTS.game_db)
+    obs.obs_data_set_default_double(settings, "clip_db",  AUDIO_DEFAULTS.clip_db)
+    obs.obs_data_set_default_string(settings, "duck_mic", "Mic/Aux")
 
     obs.obs_data_set_default_string(settings, "arr_piece",         "AERITH'S SUITE")
     obs.obs_data_set_default_string(settings, "arr_collection",    "FINAL FANTASY VII REBIRTH")
@@ -2705,6 +2825,11 @@ end
 local function add_float(props, name, text, min, max, step)
     label_above(props, name, text)
     return obs.obs_properties_add_float(props, name, "", min, max, step)
+end
+
+local function add_slider(props, name, text)
+    label_above(props, name, text)
+    return obs.obs_properties_add_float_slider(props, name, "", -30, 0, 0.5)
 end
 
 local function add_list(props, name, text, type, format)
@@ -2815,6 +2940,19 @@ function script_properties()
             "What a viewer says in chat appears in a bubble above their WeeMan. This puts viewer text on your stream, so untick it to show only names.")
         tip(obs.obs_properties_add_bool(g, "help_card", "Commands card (chat !info)"),
             "Viewers type !info to slide up a card of the chat commands that work. On every scene except Arranging, which has its own.")
+    end)
+
+    section(props, "grp_audio", "Audio", false, function(g)
+        tip(add_slider(g, "alert_db", "Alert volume (dB)"),
+            "Every overlay that plays alert sounds, plus the fire and card pull. Reset to this on every build, so change it here rather than in the mixer.")
+        tip(add_slider(g, "game_db", "Game volume (dB)"),
+            "IVGO: Game Capture and the interview's remote game. Reset to this on every build.")
+        tip(add_slider(g, "clip_db", "Clip volume (dB)"),
+            "IVGO: Clip Player. Reset to this on every build.")
+        local mic = add_list(g, "duck_mic", "Duck the game under this mic", obs.OBS_COMBO_TYPE_EDITABLE, obs.OBS_COMBO_FORMAT_STRING)
+        obs.obs_property_list_add_string(mic, "(no ducking)", "")
+        for _, n in ipairs(audio_input_names()) do obs.obs_property_list_add_string(mic, n, n) end
+        tip(mic, "The game drops while you talk: a compressor on the game, 8:1 above -20 dB, keyed from this mic, back up 100 ms after you stop. Pick (no ducking) to turn it off. Alerts, game and clips all have a -1 dB limiter too.")
     end)
 
     section(props, "grp_arranging", "Arranging", false, function(g)
