@@ -1910,7 +1910,8 @@ local function build_vertical_interview(base, params, preroll, socket_url, hosts
 end
 
 -- ── Vertical main scenes (Aitum Vertical) ────────────────────────────────────
--- 01 Starting Soon, 02 Game, 03 Camera, 04 Be Right Back and 06 Ending on
+-- 01 Starting Soon, 02 Game, 03 Camera, 04 Be Right Back, 06 Ending and
+-- 07 Arranging on
 -- the vertical canvas, each with its page's ?canvas=vertical overlay and
 -- linked to its main scene. The same cam, game capture and background
 -- videos are reused. The alert, !info and now playing sources stay on the
@@ -1919,12 +1920,15 @@ end
 -- Source rectangles {x, y, w, h} on the 1080x1920 canvas. They must match
 -- V_GAME and V_CAM in ivgo-ex's 02-game.html and 03-camera.html, times 1.5.
 -- The vertical game fills a box taller than 16:9, cropped to its centre.
+-- Arranging: V_SCORE, V_CAM and V_KEYS in 07-arranging.html, times 1.5.
 local VERTICAL_MAIN = {
-    game   = { cam = {0, 81, 1080, 795}, game = {0, 879, 1080, 987} },
-    camera = { cam = {18, 93, 1044, 1320} },
+    game      = { cam = {0, 81, 1080, 795}, game = {0, 879, 1080, 987} },
+    camera    = { cam = {18, 93, 1044, 1320} },
+    arranging = { screen = {0, 81, 1080, 1320}, cam = {24, 105, 480, 270}, keys = {12, 1674, 1056, 162} },
 }
 
-local function build_vertical_main(base, host, host_role, countdown_mins, socket_url)
+-- arr: the Arranging boot defaults {total, focus_mins, break_mins}.
+local function build_vertical_main(base, host, host_role, countdown_mins, socket_url, arr)
     local canvas, width, height = open_vertical_canvas()
     if not canvas then return end
 
@@ -2015,6 +2019,21 @@ local function build_vertical_main(base, host, host_role, countdown_mins, socket
     scene_for("IVGO · 06 Ending", function(scene)
         add(scene, make_media("IVGO: Ending Video", repo_dir() .. "/media/tetris.webm"), HOLDING_VIDEO_VERTICAL, true)
         add(scene, make_vertical_overlay("IVGO: Ending (Vertical)", url("/ending")), full)
+    end)
+
+    -- The same screen, cam and Pianoteq sources as 07 Arranging: a tall
+    -- centre crop of the score, the cam inset top left, the keyboard over
+    -- the ticker (its crop and chamfer mask are filters on the source, so
+    -- they carry over). Timer and tasks are drawn by the page.
+    scene_for("IVGO · 07 Arranging", function(scene)
+        local screen_kind = is_windows() and "monitor_capture" or "display_capture"
+        add(scene, make_capture("IVGO: Arranging Screen", screen_kind), VERTICAL_MAIN.arranging.screen, true)
+        add(scene, make_capture("IVGO: Host Camera", cam_type()), VERTICAL_MAIN.arranging.cam, true)
+        add(scene, make_capture("IVGO: Pianoteq", "window_capture"), VERTICAL_MAIN.arranging.keys)
+        add(scene, make_vertical_overlay("IVGO: Arranging Overlay (Vertical)", url("/arranging",
+            "&total="      .. urlencode(tostring(arr.total)) ..
+            "&focus_mins=" .. urlencode(tostring(arr.focus_mins)) ..
+            "&break_mins=" .. urlencode(tostring(arr.break_mins)))), full)
     end)
 
     obs.obs_canvas_release(canvas)
@@ -2454,11 +2473,12 @@ local function build_all()
         print("[IVGO] Vertical interview scenes need Interview scenes ticked too. Skipped.")
     end
     build_ending(base, socket_url, np_base)
-    -- After build_ending, so every main scene exists to link to.
-    if obs.obs_data_get_bool(settings_ref, "vertical_scenes") then
-        build_vertical_main(base, host, host_role, countdown_mins, socket_url)
-    end
     build_arranging(base, arr_piece, arr_collection, arr_sprints_total, arr_focus_mins, arr_break_mins, socket_url, np_base)
+    -- After build_ending and build_arranging, so every main scene exists to link to.
+    if obs.obs_data_get_bool(settings_ref, "vertical_scenes") then
+        build_vertical_main(base, host, host_role, countdown_mins, socket_url,
+            { total = arr_sprints_total, focus_mins = arr_focus_mins, break_mins = arr_break_mins })
+    end
     -- One-off show: off unless ticked, same as the interview scenes.
     local mahjong = obs.obs_data_get_bool(settings_ref, "mahjong_scene")
     if mahjong then
@@ -2889,7 +2909,7 @@ function script_properties()
         obs.obs_property_list_add_string(game_cams, "3 cams, stacked", "3")
         tip(game_cams, "The stacked layout puts up to three cams down the right edge of 02 Game, 320x180 each, with a shorter chat under them and the gameplay full frame. Paste a VDO.Ninja view link into the Properties of IVGO: Camera 2 and IVGO: Camera 3 after the first build; re-runs keep it. Back to One big cam removes them.")
         tip(obs.obs_properties_add_bool(g, "vertical_scenes", "Vertical scenes (needs the Aitum Vertical plugin)"),
-            "Also builds Starting Soon, Game, Camera, Be Right Back and Ending on Aitum Vertical's 1080x1920 canvas, linked to their main scenes so switching one switches both. Needs OBS 31.1 or later. Restart OBS after the first build so Aitum lists the new scenes.")
+            "Also builds Starting Soon, Game, Camera, Be Right Back, Ending and Arranging on Aitum Vertical's 1080x1920 canvas, linked to their main scenes so switching one switches both. Needs OBS 31.1 or later. Restart OBS after the first build so Aitum lists the new scenes.")
     end)
 
     section(props, "interview_scenes", "Interview scenes (IVGO · 17 Interview)", true, function(g)
