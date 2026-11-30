@@ -1782,6 +1782,137 @@ local function place_fill(scene, source, rect)
     return item
 end
 
+-- ── Host camera through VDO.Ninja ────────────────────────────────────────────
+-- For interviews the host's webcam is in a VDO.Ninja call (so the guests
+-- see them), and OBS shows it through a view link instead. Every scene
+-- with IVGO: Host Camera also gets IVGO: Host Camera VDO, a browser source
+-- just above it with the same position, size and crop, kept in step on
+-- every build. The "Host camera from" setting picks which one shows.
+-- The view link is pasted into its Properties once; re-runs keep it.
+local HOST_CAM_VDO = "IVGO: Host Camera VDO"
+
+local function host_cam_from_vdo()
+    return settings_ref and obs.obs_data_get_string(settings_ref, "host_cam_from") == "vdo"
+end
+
+-- Muted when made: the host's mic is already in OBS, so the call's copy of
+-- it would echo.
+local function make_host_cam_vdo()
+    local existing = obs.obs_get_source_by_name(HOST_CAM_VDO)
+    if existing then return existing end
+    local d = obs.obs_data_create()
+    obs.obs_data_set_string(d, "url",           "")
+    obs.obs_data_set_int   (d, "width",         1920)
+    obs.obs_data_set_int   (d, "height",        1080)
+    obs.obs_data_set_bool  (d, "reroute_audio", true)
+    obs.obs_data_set_bool  (d, "shutdown",      false)
+    local src = obs.obs_source_create("browser_source", HOST_CAM_VDO, d, nil)
+    obs.obs_data_release(d)
+    if src then
+        obs.obs_source_set_monitoring_type(src, obs.OBS_MONITORING_TYPE_NONE)
+        obs.obs_source_set_muted(src, true)
+    end
+    return src
+end
+
+local function find_item(scene, name)
+    local found = nil
+    local items = obs.obs_scene_enum_items(scene)
+    if items then
+        for _, it in ipairs(items) do
+            if obs.obs_source_get_name(obs.obs_sceneitem_get_source(it)) == name then found = it end
+        end
+        obs.sceneitem_list_release(items)
+    end
+    return found
+end
+
+local function copy_transform(from, to)
+    local info = obs.obs_transform_info()
+    if obs.obs_sceneitem_get_info2 then
+        obs.obs_sceneitem_get_info2(from, info)
+        obs.obs_sceneitem_set_info2(to, info)
+    else
+        obs.obs_sceneitem_get_info(from, info)
+        obs.obs_sceneitem_set_info(to, info)
+    end
+    local crop = obs.obs_sceneitem_crop()
+    obs.obs_sceneitem_get_crop(from, crop)
+    obs.obs_sceneitem_set_crop(to, crop)
+    if obs.obs_sceneitem_get_bounds_crop and obs.obs_sceneitem_set_bounds_crop then
+        obs.obs_sceneitem_set_bounds_crop(to, obs.obs_sceneitem_get_bounds_crop(from))
+    end
+end
+
+-- Gives this scene's Host Camera its VDO twin, or takes the twin out when
+-- the scene has no Host Camera (an interview where nobody is "this pc").
+local function twin_host_cam(scene)
+    if not scene then return end
+    local cam = find_item(scene, HOST_CAM)
+    local twin = find_item(scene, HOST_CAM_VDO)
+    if not cam then
+        if twin then obs.obs_sceneitem_remove(twin) end
+        return
+    end
+    if not twin then
+        local src = make_host_cam_vdo()
+        if not src then return end
+        twin = obs.obs_scene_add(scene, src)
+        obs.obs_source_release(src)
+        if not twin then return end
+    end
+    copy_transform(cam, twin)
+
+    -- Just above the camera. Positions count from 0 at the bottom.
+    local ci = scene_item_index(scene, HOST_CAM)
+    local ti = scene_item_index(scene, HOST_CAM_VDO)
+    if ci and ti and ti ~= ci + 1 then
+        obs.obs_sceneitem_set_order_position(twin, ti > ci and ci or ci - 1)
+    end
+
+    local vdo = host_cam_from_vdo()
+    obs.obs_sceneitem_set_visible(cam, not vdo)
+    obs.obs_sceneitem_set_visible(twin, vdo)
+end
+
+-- The main canvas's IVGO scenes. The vertical ones are twinned as they are
+-- built, since a canvas's scenes can't be listed from Lua.
+local function twin_host_cams()
+    local scenes = obs.obs_frontend_get_scenes()
+    if scenes then
+        for _, src in ipairs(scenes) do
+            if obs.obs_source_get_name(src):sub(1, #"IVGO · ") == "IVGO · " then
+                twin_host_cam(obs.obs_scene_from_source(src))
+            end
+        end
+        obs.source_list_release(scenes)
+    end
+
+    -- On Windows a webcam opens for one app at a time. With the VDO twin
+    -- showing, let OBS let go of the camera so the browser call can have it.
+    local cam = obs.obs_get_source_by_name(HOST_CAM)
+    if cam then
+        if obs.obs_source_get_unversioned_id(cam) == "dshow_input" then
+            local d = obs.obs_source_get_settings(cam)
+            obs.obs_data_set_bool(d, "deactivate_when_not_showing", host_cam_from_vdo())
+            obs.obs_source_update(cam, d)
+            obs.obs_data_release(d)
+        end
+        obs.obs_source_release(cam)
+    end
+
+    -- Hidden and unused, the VDO twin unloads its page rather than sit in
+    -- the call.
+    local twin = obs.obs_get_source_by_name(HOST_CAM_VDO)
+    if twin then
+        local d = obs.obs_source_get_settings(twin)
+        obs.obs_data_set_bool(d, "shutdown", not host_cam_from_vdo())
+        obs.obs_source_update(twin, d)
+        obs.obs_data_release(d)
+        obs.obs_source_release(twin)
+    end
+end
+
 local function link_vertical_scene(main_name, vertical_name, width, height)
     -- Aitum Vertical keeps each link on the main scene's settings, as a
     -- "canvas" list of {width, height, scene}; it switches the vertical
@@ -1894,6 +2025,7 @@ local function build_vertical_interview(base, params, preroll, socket_url, hosts
                 end
                 remove_other_cams(scene, used)
                 place(scene, overlay, 0, 0, 1080, 1920)
+                twin_host_cam(scene)
                 obs.obs_source_release(scene_src)
             else
                 print("[IVGO] Warning: could not create '" .. vertical_name .. "' on the vertical canvas")
@@ -1945,6 +2077,7 @@ local function build_vertical_main(base, host, host_role, countdown_mins, socket
             return
         end
         build(scene)
+        twin_host_cam(scene)
         obs.obs_source_release(scene_src)
         link_vertical_scene(main_name, vertical_name, width, height)
     end
@@ -2492,6 +2625,7 @@ local function build_all()
     if speedrun then
         build_speedrun(base, socket_url)
     end
+    twin_host_cams()
     fit_holding_videos()
     watch_brb_audio()
 
@@ -2805,6 +2939,7 @@ function script_defaults(settings)
     obs.obs_data_set_default_bool  (settings, "clip_player", true)
     obs.obs_data_set_default_string(settings, "clip_size", "large")
     obs.obs_data_set_default_string(settings, "game_cams", "classic")
+    obs.obs_data_set_default_string(settings, "host_cam_from", "device")
     obs.obs_data_set_default_bool  (settings, "brb_clips", true)
     obs.obs_data_set_default_bool  (settings, "weeman_avatars", true)
     obs.obs_data_set_default_bool  (settings, "weeman_bubbles", true)
@@ -2908,6 +3043,10 @@ function script_properties()
         obs.obs_property_list_add_string(game_cams, "2 cams, stacked", "2")
         obs.obs_property_list_add_string(game_cams, "3 cams, stacked", "3")
         tip(game_cams, "The stacked layout puts up to three cams down the right edge of 02 Game, 320x180 each, with a shorter chat under them and the gameplay full frame. Paste a VDO.Ninja view link into the Properties of IVGO: Camera 2 and IVGO: Camera 3 after the first build; re-runs keep it. Back to One big cam removes them.")
+        local cam_from = add_list(g, "host_cam_from", "Host camera from", obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
+        obs.obs_property_list_add_string(cam_from, "This PC's camera (IVGO: Host Camera)", "device")
+        obs.obs_property_list_add_string(cam_from, "A VDO.Ninja link (IVGO: Host Camera VDO)", "vdo")
+        tip(cam_from, "Every scene with IVGO: Host Camera also has IVGO: Host Camera VDO in the same place and size, on both canvases. This picks which one shows; build again to switch. Use the VDO link when your webcam is in a VDO.Ninja call so guests can see you: paste the call's view link for your camera into IVGO: Host Camera VDO once, re-runs keep it. It starts muted, since your mic is already in OBS. On Windows, OBS lets go of the webcam while the VDO one shows.")
         tip(obs.obs_properties_add_bool(g, "vertical_scenes", "Vertical scenes (needs the Aitum Vertical plugin)"),
             "Also builds Starting Soon, Game, Camera, Be Right Back, Ending and Arranging on Aitum Vertical's 1080x1920 canvas, linked to their main scenes so switching one switches both. Needs OBS 31.1 or later. Restart OBS after the first build so Aitum lists the new scenes.")
     end)
