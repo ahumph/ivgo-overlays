@@ -647,18 +647,27 @@ local function configure_stateful_source(src)
     obs.calldata_destroy(cd)
 end
 
--- On this scene the clip player plays random clips of the channel in the
--- video frame, over "IVGO: BRB Video" (see sync_brb_audio).
+-- The holding scenes. Their video frame plays what a mod's !brb picks on
+-- the site (Ivgo.Overlays.Holding): the scene's own video (local), the
+-- clip roulette (clips) or YouTube (yt). The clip player draws the last
+-- two over the frame, and the scene's own video is muted under them (see
+-- sync_holding_audio). Each with the videos it can hold.
 local BRB_SCENE = "IVGO · 04 Be Right Back"
+local PREROLLS = {"IVGO: Preroll (YouTube)", "IVGO: Preroll (File)"}
+local HOLDING_SCENES = {
+    {"IVGO · 01 Starting Soon", {"IVGO: Starting Soon Video"}},
+    {BRB_SCENE,                 {"IVGO: BRB Video"}},
+    {"IVGO · 06 Ending",        {"IVGO: Ending Video"}},
+    {"IVGO · 17 Interview · Starting Soon", PREROLLS},
+    {"IVGO · 17 Interview · Be Right Back", PREROLLS},
+}
 -- Where the reel plays on the clip player's 1920x1080 page: 11-clip.html's
 -- default reel_rect, and HoldingScene's L.video. The vertical BRB crops
 -- the clip player to it.
 local REEL_RECT = {24, 74, 1360, 765}
 
-local function brb_reel_on()
-    return settings_ref ~= nil
-        and obs.obs_data_get_bool(settings_ref, "clip_player")
-        and obs.obs_data_get_bool(settings_ref, "brb_clips")
+local function clip_player_on()
+    return settings_ref ~= nil and obs.obs_data_get_bool(settings_ref, "clip_player")
 end
 
 local function configure_clip_source(src)
@@ -687,9 +696,9 @@ local function build_clip(scene, base, socket_url)
     if size and size ~= "" then
         url = url .. "&clip_size=" .. size
     end
-    if brb_reel_on() then
-        url = url .. "&reel_scene=" .. urlencode(BRB_SCENE)
-    end
+    local names = {}
+    for _, h in ipairs(HOLDING_SCENES) do names[#names + 1] = h[1] end
+    url = url .. "&reel_scenes=" .. urlencode(table.concat(names, "|"))
     local src = make_browser("IVGO: Clip Player", append_socket_url(url, socket_url))
     if src then
         configure_clip_source(src)
@@ -1079,7 +1088,7 @@ local function build_brb(base, socket_url, np_base)
     --                         picked in its Properties (kept on rebuild)
     --   2. 04-brb.html        bars, cards and chat (transparent frame)
     --   3. the shared layers, the clip player among them: on this scene it
-    --      plays random clips in the frame (brb_clips)
+    --      plays what !brb picks in the frame (see HOLDING_SCENES)
     local scene_src = get_scene_source(BRB_SCENE)
     local scene     = obs.obs_scene_from_source(scene_src)
     local video     = make_media("IVGO: BRB Video", repo_dir() .. "/media/about.mkv", true)
@@ -1965,6 +1974,28 @@ local function open_vertical_canvas()
     return canvas, width, height
 end
 
+-- A vertical holding scene's frame: the main canvas's IVGO: Clip Player
+-- itself, so both canvases show the same clip or YouTube video with one
+-- sound. Cropped to the frame it draws in (REEL_RECT), fitted to rect and
+-- kept under the scene's overlay. Out of the scene with the clip player off.
+local function add_vertical_reel(scene, rect, overlay_name)
+    local clip = clip_player_on() and obs.obs_get_source_by_name("IVGO: Clip Player")
+    if not clip then
+        remove_from_scene(scene, "IVGO: Clip Player")
+        return
+    end
+    local item = place_fill(scene, clip, rect)
+    if item then
+        local crop = obs.obs_sceneitem_crop()
+        crop.left, crop.top = REEL_RECT[1], REEL_RECT[2]
+        crop.right = 1920 - REEL_RECT[1] - REEL_RECT[3]
+        crop.bottom = 1080 - REEL_RECT[2] - REEL_RECT[4]
+        obs.obs_sceneitem_set_crop(item, crop)
+        keep_below(scene, item, overlay_name)
+    end
+    obs.obs_source_release(clip)
+end
+
 local function make_vertical_overlay(name, url)
     -- A 1080x1920 browser source for a vertical scene. The page plays no
     -- sound (canvas=vertical), so it has no fader either.
@@ -2025,6 +2056,11 @@ local function build_vertical_interview(base, params, preroll, socket_url, hosts
                 end
                 remove_other_cams(scene, used)
                 place(scene, overlay, 0, 0, 1080, 1920)
+                if r.preroll then
+                    add_vertical_reel(scene, r.preroll, obs.obs_source_get_name(overlay))
+                else
+                    remove_from_scene(scene, "IVGO: Clip Player")
+                end
                 twin_host_cam(scene)
                 obs.obs_source_release(scene_src)
             else
@@ -2097,6 +2133,7 @@ local function build_vertical_main(base, host, host_role, countdown_mins, socket
     scene_for("IVGO · 01 Starting Soon", function(scene)
         add(scene, make_media("IVGO: Starting Soon Video", repo_dir() .. "/media/buts.mkv"), HOLDING_VIDEO_VERTICAL, true)
         add(scene, make_vertical_overlay("IVGO: Starting Soon (Vertical)", url("/starting-soon", countdown)), full)
+        add_vertical_reel(scene, HOLDING_VIDEO_VERTICAL, "IVGO: Starting Soon (Vertical)")
     end)
 
     scene_for("IVGO · 02 Game", function(scene)
@@ -2127,31 +2164,13 @@ local function build_vertical_main(base, host, host_role, countdown_mins, socket
     scene_for("IVGO · 04 Be Right Back", function(scene)
         add(scene, make_media("IVGO: BRB Video", repo_dir() .. "/media/about.mkv", true), HOLDING_VIDEO_VERTICAL, true)
         add(scene, make_vertical_overlay("IVGO: BRB (Vertical)", url("/brb")), full)
-        -- The clip reel: the main canvas's IVGO: Clip Player itself, so both
-        -- canvases show the same clip with one sound. Cropped to the reel's
-        -- frame (REEL_RECT) and fitted to the video slot, under the overlay.
-        if brb_reel_on() then
-            local clip = obs.obs_get_source_by_name("IVGO: Clip Player")
-            if clip then
-                local item = place_fill(scene, clip, HOLDING_VIDEO_VERTICAL)
-                if item then
-                    local crop = obs.obs_sceneitem_crop()
-                    crop.left, crop.top = REEL_RECT[1], REEL_RECT[2]
-                    crop.right = 1920 - REEL_RECT[1] - REEL_RECT[3]
-                    crop.bottom = 1080 - REEL_RECT[2] - REEL_RECT[4]
-                    obs.obs_sceneitem_set_crop(item, crop)
-                    keep_below(scene, item, "IVGO: BRB (Vertical)")
-                end
-                obs.obs_source_release(clip)
-            end
-        else
-            remove_from_scene(scene, "IVGO: Clip Player")
-        end
+        add_vertical_reel(scene, HOLDING_VIDEO_VERTICAL, "IVGO: BRB (Vertical)")
     end)
 
     scene_for("IVGO · 06 Ending", function(scene)
         add(scene, make_media("IVGO: Ending Video", repo_dir() .. "/media/tetris.webm"), HOLDING_VIDEO_VERTICAL, true)
         add(scene, make_vertical_overlay("IVGO: Ending (Vertical)", url("/ending")), full)
+        add_vertical_reel(scene, HOLDING_VIDEO_VERTICAL, "IVGO: Ending (Vertical)")
     end)
 
     -- The same screen, cam and Pianoteq sources as 07 Arranging: a tall
@@ -2399,46 +2418,161 @@ local function build_arranging(base, piece, collection, sprints_total, focus_min
     obs.obs_source_release(scene_src)
 end
 
--- The BRB video's sound is muted while the clip player is visible on 04 Be
--- Right Back with the reel on, since the reel's clips play over it in the
--- same frame. Hiding the clip player there (its eye in Sources) stops the
--- reel and brings the video's sound back. With vertical scenes, hide it on
--- the vertical BRB too, or the reel keeps going there.
-local function sync_brb_audio()
-    local video = obs.obs_get_source_by_name("IVGO: BRB Video")
-    if not video then return end
-    local muted = false
-    if brb_reel_on() then
-        local scene_src = obs.obs_get_source_by_name(BRB_SCENE)
+-- ── Holding audio ────────────────────────────────────────────────────────────
+-- A holding scene's own video is muted while the clip player plays over it
+-- (!brb clips or yt) and heard with !brb local. Hiding the clip player on
+-- a scene (its eye in Sources) brings that scene's video sound back too.
+-- The mode lives on the site, so while a holding scene is live the script
+-- reads it every few seconds from /api/overlay/holding. curl runs in the
+-- background and the next tick reads what it saved, so OBS never waits.
+local HOLDING_POLL_MS = 4000
+-- Globals, so a copy hot-loaded by ivgo_update carries on from this one.
+IVGO_HOLDING_MODE = IVGO_HOLDING_MODE or "clips"   -- the site's default
+
+local function holding_file()
+    local dir = os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"
+    return (dir:gsub("[/\\]+$", "")) .. "/ivgo_holding.json"
+end
+
+-- On Windows, os.execute would flash a console window on every poll, so
+-- curl starts hidden (CREATE_NO_WINDOW) through LuaJIT's FFI instead.
+local spawn_hidden = nil
+if is_windows() then
+    local ok, ffi = pcall(require, "ffi")
+    if ok then
+        -- Fails harmlessly on a hot reload, when these already exist.
+        pcall(ffi.cdef, [[
+            typedef struct {
+                uint32_t cb; char *lpReserved; char *lpDesktop; char *lpTitle;
+                uint32_t dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars,
+                         dwFillAttribute, dwFlags;
+                uint16_t wShowWindow, cbReserved2; uint8_t *lpReserved2;
+                void *hStdInput, *hStdOutput, *hStdError;
+            } ivgo_startupinfo;
+            typedef struct { void *hProcess, *hThread; uint32_t dwProcessId, dwThreadId; } ivgo_procinfo;
+            int CreateProcessA(const char *app, char *cmd, void *pa, void *ta, int inherit,
+                               uint32_t flags, void *env, const char *cwd,
+                               ivgo_startupinfo *si, ivgo_procinfo *pi);
+            int CloseHandle(void *h);
+        ]])
+        spawn_hidden = function(cmd)
+            local si = ffi.new("ivgo_startupinfo")
+            si.cb = ffi.sizeof(si)
+            local pi = ffi.new("ivgo_procinfo")
+            local buf = ffi.new("char[?]", #cmd + 1, cmd)
+            local called, made = pcall(ffi.C.CreateProcessA, nil, buf, nil, nil, 0, 0x08000000, nil, nil, si, pi)
+            if not (called and made ~= 0) then return false end
+            ffi.C.CloseHandle(pi.hProcess)
+            ffi.C.CloseHandle(pi.hThread)
+            return true
+        end
+    end
+end
+
+local holding_warned = false
+local function fetch_holding_mode()
+    local file = holding_file()
+    local url = scenes_base_url() .. "/api/overlay/holding"
+    local started
+    if is_windows() then
+        started = spawn_hidden and spawn_hidden(string.format('curl.exe -fsS --max-time 3 -o "%s" "%s"', file, url))
+    else
+        os.execute(string.format('(curl -fsS --max-time 3 -o "%s.part" "%s" && mv "%s.part" "%s") >/dev/null 2>&1 &',
+            file, url, file, file))
+        started = true
+    end
+    if not started and not holding_warned then
+        holding_warned = true
+        print("[IVGO] Couldn't start curl to read !brb from the site. Holding videos stay muted under the clip player.")
+    end
+end
+
+local function read_holding_mode()
+    local text = read_file(holding_file())
+    local mode = text and text:match('"brb_mode"%s*:%s*"(%a+)"')
+    if mode == "local" or mode == "clips" or mode == "yt" then return mode end
+end
+
+local function sync_holding_audio()
+    local plays_over = clip_player_on() and IVGO_HOLDING_MODE ~= "local"
+    local muted = {}
+    for _, h in ipairs(HOLDING_SCENES) do
+        local scene_src = obs.obs_get_source_by_name(h[1])
         local scene = scene_src and obs.obs_scene_from_source(scene_src)
-        local item = scene and obs.obs_scene_find_source(scene, "IVGO: Clip Player")
-        muted = item ~= nil and obs.obs_sceneitem_visible(item)
+        if scene then
+            local clip = obs.obs_scene_find_source(scene, "IVGO: Clip Player")
+            local over = plays_over and clip ~= nil and obs.obs_sceneitem_visible(clip)
+            for _, v in ipairs(h[2]) do
+                if obs.obs_scene_find_source(scene, v) then muted[v] = muted[v] or over end
+            end
+        end
         if scene_src then obs.obs_source_release(scene_src) end
     end
-    obs.obs_source_set_muted(video, muted)
-    obs.obs_source_release(video)
-end
-
--- IVGO_BRB_WATCH is a global so a reloaded copy of this script (ivgo_update)
--- can disconnect the old copy's handler before connecting its own.
-local function unwatch_brb_audio()
-    local w = IVGO_BRB_WATCH
-    if not w then return end
-    obs.signal_handler_disconnect(w.handler, "item_visible", w.fn)
-    obs.obs_source_release(w.source)
-    IVGO_BRB_WATCH = nil
-end
-
-local function watch_brb_audio()
-    unwatch_brb_audio()
-    local scene_src = obs.obs_get_source_by_name(BRB_SCENE)
-    if scene_src then
-        local handler = obs.obs_source_get_signal_handler(scene_src)
-        local fn = function(_) sync_brb_audio() end
-        obs.signal_handler_connect(handler, "item_visible", fn)
-        IVGO_BRB_WATCH = { source = scene_src, handler = handler, fn = fn }
+    for name, m in pairs(muted) do
+        local src = obs.obs_get_source_by_name(name)
+        if src then
+            obs.obs_source_set_muted(src, m)
+            obs.obs_source_release(src)
+        end
     end
-    sync_brb_audio()
+end
+
+local function holding_scene_live()
+    local cur = obs.obs_frontend_get_current_scene()
+    if not cur then return false end
+    local name = obs.obs_source_get_name(cur)
+    obs.obs_source_release(cur)
+    for _, h in ipairs(HOLDING_SCENES) do
+        if h[1] == name then return true end
+    end
+    return false
+end
+
+local function holding_tick()
+    local mode = read_holding_mode()
+    if mode and mode ~= IVGO_HOLDING_MODE then
+        IVGO_HOLDING_MODE = mode
+        print("[IVGO] !brb is " .. mode .. ".")
+        sync_holding_audio()
+    end
+    if holding_scene_live() then fetch_holding_mode() end
+end
+
+local function unwatch_holding()
+    for _, w in ipairs(IVGO_HOLDING_WATCH or {}) do
+        obs.signal_handler_disconnect(w.handler, "item_visible", w.fn)
+        obs.obs_source_release(w.source)
+    end
+    IVGO_HOLDING_WATCH = nil
+    -- An older copy's watch on BRB alone.
+    local w = IVGO_BRB_WATCH
+    if w then
+        obs.signal_handler_disconnect(w.handler, "item_visible", w.fn)
+        obs.obs_source_release(w.source)
+        IVGO_BRB_WATCH = nil
+    end
+    if IVGO_HOLDING_TICK then
+        obs.timer_remove(IVGO_HOLDING_TICK)
+        IVGO_HOLDING_TICK = nil
+    end
+end
+
+local function watch_holding()
+    unwatch_holding()
+    IVGO_HOLDING_WATCH = {}
+    for _, h in ipairs(HOLDING_SCENES) do
+        local scene_src = obs.obs_get_source_by_name(h[1])
+        if scene_src then
+            local handler = obs.obs_source_get_signal_handler(scene_src)
+            local fn = function(_) sync_holding_audio() end
+            obs.signal_handler_connect(handler, "item_visible", fn)
+            table.insert(IVGO_HOLDING_WATCH, { source = scene_src, handler = handler, fn = fn })
+        end
+    end
+    IVGO_HOLDING_TICK = holding_tick
+    obs.timer_add(holding_tick, HOLDING_POLL_MS)
+    fetch_holding_mode()
+    sync_holding_audio()
 end
 
 -- Once: an interview set up with the old one-field-per-person settings
@@ -2627,7 +2761,7 @@ local function build_all()
     end
     twin_host_cams()
     fit_holding_videos()
-    watch_brb_audio()
+    watch_holding()
 
     local count = 7 + (interviews and (gameplay and 5 or 4) or 0) + (mahjong and 1 or 0) + (bracket and 1 or 0) + (speedrun and 1 or 0)
     print("[IVGO] Done — " .. count .. " scenes created / refreshed.")
@@ -2886,19 +3020,22 @@ function script_load(settings)
     -- Keep the Starting Soon and Ending videos in their frames without a
     -- rebuild: on OBS start, on a scene collection switch, and now (when
     -- the script is reloaded with scenes already loaded).
-    -- The BRB video's mute follows the clip player the same way.
+    -- The holding videos' mute follows the clip player and !brb the same way.
     obs.obs_frontend_add_event_callback(function(event)
-        if event == obs.OBS_FRONTEND_EVENT_FINISHED_LOADING
+        if event == obs.OBS_FRONTEND_EVENT_SCENE_CHANGED then
+            -- Read !brb straight away on a holding scene, not at the next tick.
+            if holding_scene_live() then fetch_holding_mode() end
+        elseif event == obs.OBS_FRONTEND_EVENT_FINISHED_LOADING
             or event == obs.OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED then
             fit_holding_videos()
-            watch_brb_audio()
+            watch_holding()
         elseif event == obs.OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING
             or event == obs.OBS_FRONTEND_EVENT_EXIT then
-            unwatch_brb_audio()
+            unwatch_holding()
         end
     end)
     fit_holding_videos()
-    watch_brb_audio()
+    watch_holding()
 
     stop_clip_hotkey_id = obs.obs_hotkey_register_frontend(
         "ivgo_stop_clip", "IVGO: Stop clip player",
@@ -2940,7 +3077,6 @@ function script_defaults(settings)
     obs.obs_data_set_default_string(settings, "clip_size", "large")
     obs.obs_data_set_default_string(settings, "game_cams", "classic")
     obs.obs_data_set_default_string(settings, "host_cam_from", "device")
-    obs.obs_data_set_default_bool  (settings, "brb_clips", true)
     obs.obs_data_set_default_bool  (settings, "weeman_avatars", true)
     obs.obs_data_set_default_bool  (settings, "weeman_bubbles", true)
     obs.obs_data_set_default_int   (settings, "weeman_mins", 15)
@@ -3085,13 +3221,11 @@ function script_properties()
 
     section(props, "grp_chat", "Chat extras", false, function(g)
         tip(obs.obs_properties_add_bool(g, "clip_player", "Clip player (chat clip links and !so shoutouts)"),
-            "Plays a panel when anyone posts a link to one of this channel's clips, or when a mod types !so <user>. Raid alerts interrupt it.")
+            "Plays a panel when anyone posts a link to one of this channel's clips, or when a mod types !so <user>. Raid alerts interrupt it. It also fills the video frame on Starting Soon, Be Right Back, Ending and the interview's Starting Soon and Be Right Back, with what a mod picks in chat: !brb clips (the clip roulette, picked with !clips), !brb yt (YouTube, picked with !yt about, public or playlist <link>) or !brb local (the scene's own video). The scene's own video is muted while the frame plays over it.")
         local clip_size = add_list(g, "clip_size", "Clip player size", obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
         obs.obs_property_list_add_string(clip_size, "Large: 1280x720, centered", "large")
         obs.obs_property_list_add_string(clip_size, "Small: 960x540, top left", "small")
         tip(clip_size, "Large covers the middle of the canvas. Small tucks under the header bar in the top left so gameplay stays readable.")
-        tip(obs.obs_properties_add_bool(g, "brb_clips", "Random clips on Be Right Back"),
-            "Plays this channel's clips in the Be Right Back frame: the 50 most viewed from the last 90 days, topped up with older ones. Clips from chat and !so play next. To show your own video, pick a file in IVGO: BRB Video and hide IVGO: Clip Player on that scene, and on the vertical one too.")
         tip(obs.obs_properties_add_bool(g, "weeman_avatars", "WeeMan avatars (chat !weeman)"),
             "Viewers type !weeman to send a WeeMan walking along the bottom of the stream, in their chat colour with their name. One each, 20 at once. Mods clear them with !weemanclear.")
         tip(add_int(g, "weeman_mins", "WeeMan: minutes on screen", 1, 120, 1), "How long each WeeMan stays.")
